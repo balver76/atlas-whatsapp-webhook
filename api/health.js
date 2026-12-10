@@ -90,7 +90,7 @@ export default async function health(req, res) {
     res.setHeader("Allow", "GET");
     return send(405, { status: "method_not_allowed" });
   }
-  const secret = process.env.HEALTH_CHECK_SECRET;
+  const secret = process.env.WA_HEALTH_SECRET;
   if (!secret || secret.length < 32) return send(503, { status: "authentication_configuration_failure" });
   const actual = Buffer.from(typeof req.headers?.authorization === "string" ? req.headers.authorization : "");
   const expected = Buffer.from("Bearer " + secret);

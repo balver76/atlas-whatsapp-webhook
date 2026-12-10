@@ -20,5 +20,5 @@ jobs:
       - run: node scripts/wa-health.js
         env:
           WA_HEALTH_URL: https://atlas-whatsapp-webhook.vercel.app/api/health
-          HEALTH_CHECK_SECRET: ${{ secrets.WA_HEALTH_SECRET }}
+          WA_HEALTH_SECRET: ${{ secrets.WA_HEALTH_SECRET }}
           HEALTHCHECKS_PING_URL: ${{ secrets.WA_HEALTH_HEARTBEAT }}

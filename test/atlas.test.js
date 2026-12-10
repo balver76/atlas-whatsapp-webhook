@@ -10,7 +10,7 @@ const address = "Flat 4\n18 Example Road\nWare\nSG12 1AA";
 const secret = "a".repeat(32);
 const scheduler = {
   WA_HEALTH_URL: "https://atlas-whatsapp-webhook.vercel.app/api/health",
-  HEALTH_CHECK_SECRET: secret,
+  WA_HEALTH_SECRET: secret,
   HEALTHCHECKS_PING_URL: "https://hc-ping.com/00000000-0000-0000-0000-000000000000",
 };
 
@@ -347,6 +347,16 @@ for (const mode of ["down", "write", "timeout", "first", "meta"]) {
   });
 }
 
+test("health auth uses WA_HEALTH_SECRET and fails closed when it is missing", async t => {
+  const { calls } = mock(t);
+  delete process.env.WA_HEALTH_SECRET;
+  process.env.HEALTH_CHECK_SECRET = secret;
+  const res = await check();
+  assert.equal(res.statusCode, 503);
+  assert.deepEqual(JSON.parse(res.body), { status: "authentication_configuration_failure" });
+  assert.equal(calls.length, 0);
+});
+
 test("supported Graph version defaults and overrides apply to both WhatsApp paths", async t => {
   const { calls } = mock(t);
   for (const version of ["v25.0", "v26.0"]) {
@@ -405,7 +415,7 @@ for (const [httpCode, body, component] of [
 
 test("heartbeat delivery failures retry twice and are recorded without the URL", async () => {
   let attempts = 0;
-  const record = await run({ ...scheduler, HEALTH_CHECK_SECRET: "" }, async () => {
+  const record = await run({ ...scheduler, WA_HEALTH_SECRET: "" }, async () => {
     attempts++;
     return new Response("failure", { status: 503 });
   });

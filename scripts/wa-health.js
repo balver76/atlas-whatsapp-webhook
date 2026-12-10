@@ -24,11 +24,11 @@ export async function run(env = process.env, http = fetch) {
     return { status: "failure", component: "heartbeat_configuration", notification: "unavailable" };
   }
   let component = "scheduler_configuration";
-  if (env.WA_HEALTH_URL === endpoint && env.HEALTH_CHECK_SECRET?.length >= 32) {
+  if (env.WA_HEALTH_URL === endpoint && env.WA_HEALTH_SECRET?.length >= 32) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const response = await http(endpoint, {
-          headers: { Authorization: "Bearer " + env.HEALTH_CHECK_SECRET },
+          headers: { Authorization: "Bearer " + env.WA_HEALTH_SECRET },
           signal: AbortSignal.timeout(30000), redirect: "error",
         });
         const body = await response.json().catch(() => null);
