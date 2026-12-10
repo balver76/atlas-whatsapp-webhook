@@ -25,6 +25,7 @@ function mock(t) {
     Object.assign(process.env, oldEnv);
   });
   Date.now = () => now;
+  delete process.env.WA_GRAPH_VERSION;
   Object.assign(process.env, {
     ...scheduler, KV_REST_API_URL: "https://redis.invalid", KV_REST_API_TOKEN: "mock-redis",
     RESEND_API_KEY: "re_mock", PHONE_NUMBER_ID: "123", WA_TOKEN: "mock-wa", VERIFY_TOKEN: "mock-verify",
@@ -82,11 +83,15 @@ function mock(t) {
       return Response.json({ id: "mock" });
     }
     assert.match(url, /^https:\/\/graph.facebook.com\//);
+    calls.push(["graph-url", url]);
     if (url.endsWith("/messages")) {
       replies.push(JSON.parse(init.body).text.body);
       return Response.json({});
     }
     calls.push(["meta", init.method]);
+    if (inject.meta === "expired") {
+      return Response.json({ error: { code: 190, message: "mock-wa" } }, { status: 400 });
+    }
     return inject.meta ? new Response("mock-wa", { status: 403 }) : Response.json({ id: "123" });
   };
   return { redis, calls, emails, replies, inject };
@@ -305,12 +310,12 @@ test("health probe uses short TTLs and deletes its key without touching sessions
   assert.equal(payload.checks.whatsapp.authentication, "ok");
   assert.ok(payload.unperformed.includes("whatsapp_message_delivery"));
   assert.ok(Number.isFinite(Date.parse(payload.timestamp)));
-  assert.deepEqual(calls.map(item => item[0]), ["SET", "SET", "GET", "DEL", "EVAL", "meta"]);
+  assert.deepEqual(calls.map(item => item[0]), ["SET", "SET", "GET", "DEL", "EVAL", "graph-url", "meta"]);
   assert.match(calls[1][1], /^wa:health:probe:/);
   assert.deepEqual(calls[1].slice(3), ["EX", 45, "NX"]);
   assert.equal(calls[1][1], calls[2][1]);
   assert.equal(calls[2][1], calls[3][1]);
-  assert.equal(calls[5][1], undefined);
+  assert.equal(calls[6][1], undefined);
   assert.deepEqual([...redis.entries()], [[stateKey, "preserved"]]);
   assert.equal(replies.length + emails.size, 0);
 });
@@ -341,6 +346,28 @@ for (const mode of ["down", "write", "timeout", "first", "meta"]) {
     assert.doesNotMatch(res.body, /mock-(redis|wa)/);
   });
 }
+
+test("supported Graph version defaults and overrides apply to both WhatsApp paths", async t => {
+  const { calls } = mock(t);
+  for (const version of ["v25.0", "v26.0"]) {
+    if (version === "v26.0") process.env.WA_GRAPH_VERSION = version;
+    assert.equal((await send("New booking")).statusCode, 200);
+    assert.equal((await check()).statusCode, 200);
+    const base = "https://graph.facebook.com/" + version + "/123";
+    assert.deepEqual(calls.filter(call => call[0] === "graph-url").slice(-2), [
+      ["graph-url", base + "/messages"], ["graph-url", base + "?fields=id"],
+    ]);
+  }
+});
+
+test("Graph 400 OAuth expiry is reported as sanitized authentication failure", async t => {
+  const { inject } = mock(t);
+  inject.meta = "expired";
+  const res = await check();
+  assert.equal(res.statusCode, 503);
+  assert.deepEqual(JSON.parse(res.body).checks.whatsapp, { connectivity: "ok", authentication: "failed" });
+  assert.doesNotMatch(res.body, /mock-wa/);
+});
 
 test("concurrent health probes permit one writer", async t => {
   const { calls } = mock(t);

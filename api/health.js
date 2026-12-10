@@ -66,7 +66,12 @@ async function probeWhatsApp() {
       signal: AbortSignal.timeout(4000), redirect: "error",
     });
     if (result.status === 401 || result.status === 403) return { connectivity: "ok", authentication: "failed" };
-    if (!result.ok) return { connectivity: "ok", authentication: "unverified", phoneLookup: "failed" };
+    if (!result.ok) {
+      const body = await result.json().catch(() => null);
+      const code = body?.error?.code;
+      if ([104, 190, 200].includes(code)) return { connectivity: "ok", authentication: "failed" };
+      return { connectivity: "ok", authentication: "unverified", phoneLookup: "failed" };
+    }
     return { connectivity: "ok", authentication: (await result.json()).id === id ? "ok" : "failed" };
   } catch {
     return { connectivity: "failed", authentication: "unverified" };
