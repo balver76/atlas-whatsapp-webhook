@@ -60,6 +60,10 @@ function mock(t) {
       }
       const [, , , lock, state, processed, owner, saved, , finished] = args;
       if (redis.get(lock) !== owner) return Response.json({ result: 0 });
+      if (saved && JSON.parse(saved).stage === "complete" && inject.completeWrite) {
+        inject.completeWrite = false;
+        throw new Error("mock Redis failure before completion write");
+      }
       if (saved) redis.set(state, saved);
       if (finished) redis.set(processed, "1");
       return Response.json({ result: 1 });
@@ -67,7 +71,10 @@ function mock(t) {
     if (url === "https://api.resend.com/emails") {
       const key = init.headers["Idempotency-Key"];
       assert.match(key, /^wa-booking\/[0-9a-f-]{36}$/);
-      emails.set(key, JSON.parse(init.body));
+      const payload = JSON.parse(init.body);
+      if (emails.has(key)) assert.deepEqual(payload, emails.get(key));
+      if (inject.rejectEmail) return new Response("mock-resend", { status: 429 });
+      emails.set(key, payload);
       if (inject.email) {
         inject.email = false;
         throw new Error("lost response after acceptance");
@@ -152,15 +159,13 @@ test("calendar validation, missing time, UK midnight, GMT/BST gaps and overlaps"
   assert.equal(incomplete.state.time, undefined);
 });
 
-test("invalid and excessive passenger counts stay at their step; NO cancels", async t => {
+test("invalid passenger counts stay at their step; NO cancels", async t => {
   const { emails, replies } = mock(t);
   for (const input of ["hello", address, "Example Airport", "tomorrow", "20:00"]) await send(input);
-  for (const input of ["0", "-1", "1.5", "lots"]) {
+  for (const input of ["0", "-1", "1.5", "lots", "9007199254740992"]) {
     await send(input);
     assert.match(replies.at(-1), /whole number/);
   }
-  await send("9");
-  assert.match(replies.at(-1), /01920 282828/);
   await send("8");
   assert.match(replies.at(-1), /Passengers: 8/);
   await send("NO");
@@ -189,6 +194,77 @@ test("ambiguous email response retries with the same key", async t => {
   assert.equal(JSON.parse(redis.get(stateKey)).stage, "pending");
   assert.equal((await send("YES", "retry")).statusCode, 200);
   assert.equal(emails.size, 1);
+});
+
+test("above eight, large groups can submit the full count without a price or availability promise", async t => {
+  const { replies, emails } = mock(t);
+  for (const size of [8, 9, 120]) {
+    for (const input of ["New booking", address, "Example Airport", "tomorrow", "20:00", String(size)]) {
+      await send(input);
+    }
+    const summary = replies.at(-1);
+    assert.match(summary, new RegExp("Passengers: " + size + "\\b"));
+    assert.equal(summary.includes("may require multiple vehicles"), size > 8);
+    assert.equal(summary.includes("office will confirm availability"), size > 8);
+    assert.doesNotMatch(summary, /£|vehicles (?:are|have been) (?:available|allocated)/i);
+    await send("YES");
+    assert.match([...emails.values()].at(-1).text, new RegExp("Passengers: " + size + "$"));
+    assert.match(replies.at(-1), /contact you to confirm availability/);
+  }
+  assert.equal(emails.size, 3);
+});
+
+test("provider rejection does not acknowledge receipt, and a later YES can retry", async t => {
+  const { redis, replies, emails, inject } = mock(t);
+  await booking();
+  inject.rejectEmail = true;
+  assert.equal((await send("YES")).statusCode, 503);
+  assert.equal(emails.size, 0);
+  assert.match(replies.at(-1), /couldn't verify receipt/);
+  assert.equal(JSON.parse(redis.get(stateKey)).stage, "pending");
+  inject.rejectEmail = false;
+  assert.equal((await send("YES")).statusCode, 200);
+  assert.equal(emails.size, 1);
+});
+
+test("recover from a Redis failure after email acceptance without duplicating the email", async t => {
+  const { redis, replies, emails, inject } = mock(t);
+  await booking();
+  inject.completeWrite = true;
+  assert.equal((await send("YES", "confirm-retry")).statusCode, 503);
+  assert.equal(emails.size, 1);
+  assert.equal(JSON.parse(redis.get(stateKey)).stage, "pending");
+  assert.doesNotMatch(replies.at(-1), /request has been received/);
+  assert.equal((await send("YES", "confirm-retry")).statusCode, 200);
+  assert.equal(emails.size, 1);
+  assert.match(replies.at(-1), /request has been received/);
+});
+
+test("legacy pickup resumes at destination and a date correction preserves both addresses", async t => {
+  const { redis, replies } = mock(t);
+  redis.set(stateKey, JSON.stringify({ step: 2, pickup: address }));
+  await send("Example Airport");
+  await send("today");
+  await send("11:00");
+  assert.match(replies.at(-1), /invalid, has passed or is ambiguous/);
+  await send("CHANGE DATE");
+  await send("tomorrow");
+  await send("07:00");
+  await send("10");
+  assert.match(replies.at(-1), /Pickup: Flat 4[\s\S]*Destination: Example Airport\nDate: 02\/01\/2030\nTime: 07:00 GMT\nPassengers: 10/);
+});
+
+test("expired completion does not turn a late acknowledgement into a booking", async t => {
+  const { redis, replies } = mock(t);
+  await booking();
+  await send("YES");
+  redis.delete(stateKey);
+  const previous = replies.length;
+  await send("Thanks!");
+  assert.equal(replies.length, previous);
+  assert.equal(redis.has(stateKey), false);
+  await send("New booking");
+  assert.equal(replies.at(-1), welcome);
 });
 
 test("legacy sessions retain addresses and reconfirm interpreted dates", async t => {
@@ -310,4 +386,22 @@ test("heartbeat delivery failures retry twice and are recorded without the URL",
   assert.equal(record.component, "scheduler_configuration");
   assert.equal(record.notification, "heartbeat_delivery_failed");
   assert.ok(!JSON.stringify(record).includes(scheduler.HEALTHCHECKS_PING_URL));
+});
+
+
+test("external endpoint timeouts are bounded and independently signalled", async () => {
+  let requests = 0;
+  const result = await run(scheduler, async (url, init) => {
+    assert.ok(init.signal instanceof AbortSignal);
+    if (url === scheduler.WA_HEALTH_URL) {
+      requests++;
+      throw new DOMException("synthetic timeout", "TimeoutError");
+    }
+    assert.equal(url, scheduler.HEALTHCHECKS_PING_URL + "/fail");
+    assert.match(init.body, /application_unreachable_or_timeout/);
+    return new Response("OK");
+  });
+  assert.equal(requests, 2);
+  assert.equal(result.status, "failure");
+  assert.equal(result.notification, "heartbeat_accepted");
 });
