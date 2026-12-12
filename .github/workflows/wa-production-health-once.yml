@@ -1,0 +1,45 @@
+name: Verify production health once
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main' && vars.WA_HEALTH_ENABLED == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify production health without a heartbeat
+        shell: bash
+        env:
+          WA_HEALTH_SECRET: ${{ secrets.WA_HEALTH_SECRET }}
+        run: |
+          node --input-type=module <<'NODE'
+          const url = "https://atlas-whatsapp-webhook.vercel.app/api/health";
+          const result = { unauthenticatedHttp: null, authenticatedHttp: null,
+            redis: "NOT RUN", metaReadAccess: "NOT RUN", result: "FAIL" };
+          try {
+            const denied = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(10000) });
+            result.unauthenticatedHttp = denied.status;
+            const authGateOk = denied.status === 401 && (await denied.json()).status === "unauthorised";
+            const secret = process.env.WA_HEALTH_SECRET;
+            if (authGateOk && secret?.length >= 32) {
+              const response = await fetch(url, {
+                headers: { Authorization: "Bearer " + secret },
+                redirect: "error",
+                signal: AbortSignal.timeout(35000),
+              });
+              result.authenticatedHttp = response.status;
+              const body = await response.json();
+              result.redis = body?.checks?.redis === "ok" ? "PASS" : "FAIL";
+              const meta = body?.checks?.whatsapp;
+              result.metaReadAccess = meta?.connectivity === "ok" && meta?.authentication === "ok" ? "PASS" : "FAIL";
+              if (response.status === 200 && body?.status === "ok" &&
+                  body?.checks?.configuration === "ok" && result.redis === "PASS" &&
+                  result.metaReadAccess === "PASS") result.result = "PASS";
+            }
+          } catch {
+            // Keep raw responses, request errors and credentials out of the log.
+          }
+          console.log(JSON.stringify(result));
+          process.exitCode = result.result === "PASS" ? 0 : 1;
+          NODE
