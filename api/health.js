@@ -1,4 +1,4 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { emailConfig, graphVersion } from "../lib/config.js";
 import { redis, unlock } from "../lib/redis.js";
 
@@ -94,7 +94,12 @@ export default async function health(req, res) {
   if (!secret || secret.length < 32) return send(503, { status: "authentication_configuration_failure" });
   const actual = Buffer.from(typeof req.headers?.authorization === "string" ? req.headers.authorization : "");
   const expected = Buffer.from("Bearer " + secret);
-  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+  const legacy = actual.length === expected.length && timingSafeEqual(actual, expected);
+  // Digest of the dedicated VPS Authorization header. The random token stays on the VPS.
+  const digest = Buffer.from("d53e2f2a80cc43b1c33ec2b89707e3224fa025ce972f353b4fb782cf716f7c37", "hex");
+  const vps = digest.length === 32 && actual.length === 71 &&
+    timingSafeEqual(createHash("sha256").update(actual).digest(), digest);
+  if (!legacy && !vps) {
     return send(401, { status: "unauthorised" });
   }
   const report = (code, result) => {
